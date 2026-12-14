@@ -1,170 +1,134 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
-//
-// 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
-#include "bsp_button.h"
+// main/main.c
+// Daniel's Passport — Offline Daily Habit Tracker for FoloToy AI Passport.
+// Boots directly into the Harrow-styled application UI (never the baseline test
+// menu), checks date certainty on cold/overnight boot, persists state changes
+// immediately across power loss in dual-slot NVS, and enters ultra-low-power
+// deep sleep after inactivity with any-button GPIO0 wake.
 #include "bsp_audio.h"
 #include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
-#include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+#include "bsp_button.h"
+#include "bsp_display.h"
+#include "bsp_i2c.h"
+#include "bsp_pins.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "key_guard.h"
+#include "passport_logic.h"
+#include "passport_storage.h"
+#include "passport_ui.h"
+#include <sys/time.h>
+#include <time.h>
 
-static const char *TAG = "main";
+static const char *TAG = "daniels_passport";
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+#define INPUT_QUEUE_DEPTH         16
+#define INPUT_POLL_PERIOD_MS      80
+#define KEY_GUARD_MAX_US          (10LL * 1000 * 1000)
+#define PASSPORT_RTC_MAGIC        0x44504153u // "DPAS"
+#define SHORT_SLEEP_CERTAIN_SEC   (6 * 3600)  // Wakes < 6h keep date certain; overnight prompts check
 
 typedef struct {
     bsp_btn_t btn;
     bsp_btn_ev_t event;
 } input_event_t;
 
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
-
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
 static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
+static TaskHandle_t s_worker_task;
 static volatile bool s_input_ready;
+static key_guard_t s_key_guard;
 
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
+static RTC_DATA_ATTR uint32_t s_rtc_magic;
+static RTC_DATA_ATTR int64_t  s_rtc_sleep_sec;
+
+static int64_t read_rtc_wall_seconds(void)
+{
+    struct timeval tv = {0};
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec;
+}
+
+static void log_sleep_step(const char *step, esp_err_t err)
+{
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Deep sleep %s warning: %s", step, esp_err_to_name(err));
     }
 }
 
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
-
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
-    }
-
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
-}
-
-static void enter_menu(void) {
-    menu_build();
-}
-
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
-        }
+static void enter_hardware_deep_sleep(void)
+{
+    // Refuse deep sleep while any button is physically held down so GPIO0 low-level
+    // wakeup does not fire immediately at sleep entry.
+    int mv = bsp_button_read_mv();
+    if (mv >= 0 && mv < BSP_BTN_MV_RELEASED_MIN) {
         return;
     }
 
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
-    if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
+    s_input_ready = false;
+    (void)passport_storage_flush(1000);
 
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
-        }
+    ESP_LOGI(TAG, "Inactivity timeout reached; entering deep sleep (any button wakes)");
+
+    int level = 0;
+    esp_err_t err = bsp_button_prepare_deep_sleep(&level);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Button handoff for deep sleep failed (%s); restarting",
+                 esp_err_to_name(err));
+        esp_restart();
         return;
     }
-    bsp_lvgl_unlock();
+
+    log_sleep_step("GPIO0 wake arm",
+                   esp_deep_sleep_enable_gpio_wakeup(1ULL << BSP_BTN_GPIO,
+                                                     ESP_GPIO_WAKEUP_GPIO_LOW));
+
+    // Terminal peripheral shutdown sequence: CW2017 -> ES8311 -> I2S -> I2C -> LCD
+    log_sleep_step("CW2017 suspend", bsp_battery_sleep());
+    log_sleep_step("ES8311 suspend", bsp_audio_sleep());
+    log_sleep_step("I2S pin release", bsp_audio_prepare_deep_sleep());
+    log_sleep_step("I2C pin release", bsp_i2c_prepare_deep_sleep());
+
+    if (!bsp_lvgl_lock(1000)) {
+        ESP_LOGE(TAG, "Could not acquire LVGL lock before deep sleep; restarting");
+        esp_restart();
+        return;
+    }
+    log_sleep_step("ST7789 suspend", bsp_display_prepare_deep_sleep());
+
+    s_rtc_magic = PASSPORT_RTC_MAGIC;
+    s_rtc_sleep_sec = read_rtc_wall_seconds();
+
+    esp_deep_sleep_start();
+    esp_restart();
 }
 
-static void input_task(void *arg) {
+static void app_worker_task(void *arg)
+{
     (void)arg;
-    input_event_t input;
+    input_event_t ev;
     for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
+        if (xQueueReceive(s_input_queue, &ev, pdMS_TO_TICKS(INPUT_POLL_PERIOD_MS)) == pdTRUE) {
+            passport_ui_on_button(ev.btn, ev.event);
+        }
+        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
+        if (passport_ui_poll_idle_and_repeat(now_ms)) {
+            enter_hardware_deep_sleep();
         }
     }
 }
 
-static esp_err_t input_dispatch_init(void) {
+static esp_err_t app_worker_init(void)
+{
     s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
+    if (!s_input_queue) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(app_worker_task, "passport_app", 4096, NULL, 5, &s_worker_task) != pdPASS) {
         vQueueDelete(s_input_queue);
         s_input_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -172,11 +136,12 @@ static esp_err_t input_dispatch_init(void) {
     return ESP_OK;
 }
 
-static void input_dispatch_deinit(void) {
+static void app_worker_deinit(void)
+{
     s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
+    if (s_worker_task) {
+        vTaskDelete(s_worker_task);
+        s_worker_task = NULL;
     }
     if (s_input_queue) {
         vQueueDelete(s_input_queue);
@@ -184,96 +149,97 @@ static void input_dispatch_deinit(void) {
     }
 }
 
-// Waking from deep sleep by key reboots the chip while that key is still held: the
-// button component starts a few hundred milliseconds later, registers a press that
-// is already down, and grades it a long press once it has been down for its
-// threshold (500 ms here), so an unintended action fires almost immediately. Drop
-// key actions until that press comes up; the deadline is only a safety net so a
-// stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
-#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
-static key_guard_t s_key_guard;
-
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
-static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
+// Runs on the button component's shared esp_timer task; enqueue only and return immediately.
+static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
+{
     (void)user;
-    // Consume the guard before the readiness check: a release can arrive after the
-    // post-init voltage sample but before input dispatch is ready, and dropping it
-    // here would leave the guard armed to swallow the next real press.
+    // Consume deep-sleep key-wake guard BEFORE readiness check so an early release
+    // disarms the guard instead of dropping the first user press after boot.
     const bool was_armed = s_key_guard.armed;
     if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
         if (was_armed && !s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
+            ESP_LOGI(TAG, "Wake key released; input armed");
         }
         return;
     }
-    if (!s_input_ready || !s_input_queue) return;
+    if (!s_input_ready || !s_input_queue) {
+        return;
+    }
     const input_event_t input = { .btn = btn, .event = ev };
     (void)xQueueSend(s_input_queue, &input, 0);
 }
 
-void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Daniel's Passport starting");
+
     const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
-        ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
-    }
-    // 按键唤醒时,那颗键在整个启动期间还按着。先挡住它的动作(见 on_key)。
     if (wake_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
         key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_MAX_US);
-        ESP_LOGI(TAG, "按键唤醒:先屏蔽按键动作,直到那颗键松手");
+        ESP_LOGI(TAG, "GPIO key wake detected: guarding held wake key until release");
     }
 
-    bsp_i2c_init();
-    bsp_i2c_scan();
+    // Determine whether today's date is certain (short deep-sleep wake) or uncertain
+    // (cold power-on, battery loss, first boot, or long overnight sleep).
+    bool date_uncertain = true;
+    if (esp_reset_reason() == ESP_RST_DEEPSLEEP && s_rtc_magic == PASSPORT_RTC_MAGIC) {
+        int64_t now_sec = read_rtc_wall_seconds();
+        int64_t slept_sec = now_sec - s_rtc_sleep_sec;
+        if (slept_sec >= 0 && slept_sec < SHORT_SLEEP_CERTAIN_SEC) {
+            date_uncertain = false;
+        }
+    }
 
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
+    // 1. Initialize NVS and restore persisted habit tracker records if available.
+    esp_err_t nvs_err = passport_storage_init();
+    passport_app_t *app = passport_ui_app();
+    const passport_date_t default_date = { 2026, 12, 13 };
+    passport_app_init(app, default_date, true);
+
+    bool restored = false;
+    if (nvs_err == ESP_OK) {
+        restored = passport_storage_load(app, date_uncertain);
+        (void)passport_storage_start();
+    }
+
+    // 2. Initialize board peripherals via BSP.
+    bsp_i2c_init();
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
-                      "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
+        ESP_LOGE(TAG, "Display/LVGL init failed (MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
                  BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
         return;
     }
     bsp_display_backlight(100);
 
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
+    bool battery_ok = (bsp_battery_init() == ESP_OK);
 
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
+    // Offline silent application: suspend ES8311 immediately so codec burns minimal standby power.
+    if (bsp_audio_init() == ESP_OK) {
+        (void)bsp_audio_sleep();
+    }
+
+    esp_err_t worker_err = app_worker_init();
+    esp_err_t button_err = (worker_err == ESP_OK)
+        ? bsp_button_init(on_key, NULL)
+        : ESP_ERR_INVALID_STATE;
+    if (worker_err != ESP_OK || button_err != ESP_OK) {
+        ESP_LOGE(TAG, "Button subsystem init failed (worker=%s btn=%s)",
+                 esp_err_to_name(worker_err), esp_err_to_name(button_err));
+        if (worker_err == ESP_OK) {
+            app_worker_deinit();
+        }
     } else if (s_key_guard.armed) {
-        // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
-        // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
         const bool released = bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN;
         key_guard_sync_released(&s_key_guard, released);
-        if (!s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
-        }
     }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
 
+    // 3. Enter redesigned Harrow UI directly.
     if (bsp_lvgl_lock(1000)) {
-        enter_menu();
+        passport_ui_enter(battery_ok);
         bsp_lvgl_unlock();
-        s_input_ready = true;
+        s_input_ready = (worker_err == ESP_OK && button_err == ESP_OK);
     }
 
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
+    ESP_LOGI(TAG, "Daniel's Passport ready: restored=%d date_uncertain=%d battery=%d buttons=%d",
+             restored, date_uncertain, battery_ok, s_input_ready);
 }
